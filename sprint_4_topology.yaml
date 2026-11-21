@@ -1,0 +1,266 @@
+annotations: []
+smart_annotations: []
+nodes:
+  - boot_disk_size: null
+    configuration:
+      - name: ios_config.txt
+        content: |-
+          hostname R1
+          ip routing
+          !
+          ip domain lookup
+          ip dns server
+          ip host server.headington.edu 192.168.20.100
+          !
+          ip dhcp excluded-address 192.168.10.1
+          ip dhcp excluded-address 192.168.11.1
+          !
+          ip dhcp pool CLIENT1_POOL
+           network 192.168.10.0 255.255.255.0
+           default-router 192.168.10.1
+           dns-server 192.168.10.1
+          !
+          ip dhcp pool CLIENT2_POOL
+           network 192.168.11.0 255.255.255.0
+           default-router 192.168.11.1
+           dns-server 192.168.11.1
+          !
+          interface GigabitEthernet0/0
+           ip address dhcp
+           ip nat outside
+           no shutdown
+          !
+          interface GigabitEthernet0/1
+           ip address 192.168.10.1 255.255.255.0
+           ip nat inside
+           no shutdown
+          !
+          interface GigabitEthernet0/2
+           ip address 192.168.11.1 255.255.255.0
+           ip nat inside
+           no shutdown
+          !
+          interface GigabitEthernet0/3
+           ip address 192.168.20.1 255.255.255.0
+           ip nat inside
+           no shutdown
+          !
+          access-list 1 permit 192.168.10.0 0.0.0.255
+          access-list 1 permit 192.168.11.0 0.0.0.255
+          access-list 1 permit 192.168.20.0 0.0.0.255
+          ip nat inside source list 1 interface GigabitEthernet0/0 overload
+          !
+          end
+    cpu_limit: null
+    cpus: null
+    data_volume: null
+    hide_links: false
+    id: n0
+    image_definition: null
+    label: DH-R1
+    node_definition: iosv
+    parameters: {}
+    priority: null
+    pyats:
+      username: null
+      password: null
+      enable_password: null
+    ram: null
+    tags: []
+    x: 0
+    y: 0
+    interfaces:
+      - id: i0
+        label: Loopback0
+        mac_address: null
+        type: loopback
+      - id: i1
+        label: GigabitEthernet0/0
+        mac_address: null
+        type: physical
+        slot: 0
+      - id: i2
+        label: GigabitEthernet0/1
+        mac_address: null
+        type: physical
+        slot: 1
+      - id: i3
+        label: GigabitEthernet0/2
+        mac_address: null
+        type: physical
+        slot: 2
+      - id: i4
+        label: GigabitEthernet0/3
+        mac_address: null
+        type: physical
+        slot: 3
+  - boot_disk_size: null
+    configuration:
+      - name: node.cfg
+        content: |-
+          # this is a shell script which will be sourced at boot
+          hostname DH-Client1
+          USERNAME=cisco
+          PASSWORD=cisco
+          ip link set eth0 up
+          udhcpc -i eth0
+    cpu_limit: null
+    cpus: null
+    data_volume: null
+    hide_links: false
+    id: n1
+    image_definition: null
+    label: DH-Client1
+    node_definition: alpine
+    parameters: {}
+    priority: null
+    pyats:
+      username: null
+      password: null
+      enable_password: null
+    ram: null
+    tags: []
+    x: 80
+    y: -120
+    interfaces:
+      - id: i0
+        label: eth0
+        mac_address: null
+        type: physical
+        slot: 0
+  - boot_disk_size: null
+    configuration:
+      - name: node.cfg
+        content: |-
+          # this is a shell script which will be sourced at boot
+          hostname DH-Client2
+          USERNAME=cisco
+          PASSWORD=cisco
+          ip link set eth0 up
+          udhcpc -i eth0
+    cpu_limit: null
+    cpus: null
+    data_volume: null
+    hide_links: false
+    id: n2
+    image_definition: null
+    label: DH-Client2
+    node_definition: alpine
+    parameters: {}
+    priority: null
+    pyats:
+      username: null
+      password: null
+      enable_password: null
+    ram: null
+    tags: []
+    x: -160
+    y: -80
+    interfaces:
+      - id: i0
+        label: eth0
+        mac_address: null
+        type: physical
+        slot: 0
+  - boot_disk_size: null
+    configuration:
+      - name: node.cfg
+        content: |-
+          # this is a shell script which will be sourced at boot
+          hostname DH-Server
+          USERNAME=cisco
+          PASSWORD=cisco
+          ip addr add 192.168.20.100/24 dev eth0
+          ip link set eth0 up
+          ip route add default via 192.168.20.1
+          echo "nameserver 192.168.20.1" > /etc/resolv.conf
+    cpu_limit: null
+    cpus: null
+    data_volume: null
+    hide_links: false
+    id: n3
+    image_definition: null
+    label: DH-Server
+    node_definition: alpine
+    parameters: {}
+    priority: null
+    pyats:
+      username: null
+      password: null
+      enable_password: null
+    ram: null
+    tags: []
+    x: -80
+    y: 160
+    interfaces:
+      - id: i0
+        label: eth0
+        mac_address: null
+        type: physical
+        slot: 0
+  - boot_disk_size: null
+    configuration:
+      - name: default
+        content: NAT
+    cpu_limit: null
+    cpus: null
+    data_volume: null
+    hide_links: false
+    id: n4
+    image_definition: null
+    label: ext-conn
+    node_definition: external_connector
+    parameters: {}
+    priority: null
+    pyats:
+      username: null
+      password: null
+      enable_password: null
+    ram: null
+    tags: []
+    x: 160
+    y: 40
+    interfaces:
+      - id: i0
+        label: port
+        mac_address: null
+        type: physical
+        slot: 0
+links:
+  - id: l0
+    n1: n0
+    n2: n4
+    i1: i1
+    i2: i0
+    conditioning: {}
+    label: DH-R1-GigabitEthernet0/0<->ext-conn-port
+  - id: l1
+    n1: n0
+    n2: n1
+    i1: i2
+    i2: i0
+    conditioning: {}
+    label: DH-R1-GigabitEthernet0/1<->DH-Client1-eth0
+  - id: l2
+    n1: n0
+    n2: n2
+    i1: i3
+    i2: i0
+    conditioning: {}
+    label: DH-R1-GigabitEthernet0/2<->DH-Client2-eth0
+  - id: l3
+    n1: n0
+    n2: n3
+    i1: i4
+    i2: i0
+    conditioning: {}
+    label: DH-R1-GigabitEthernet0/3<->DH-Server-eth0
+lab:
+  description: 'Sprint 4: CML 1-Router Network Topology & Infrastructure Deployment'
+  notes: ''
+  title: Sprint 4 - DH
+  node_staging:
+    enabled: false
+    start_remaining: true
+    abort_on_failure: false
+  version: 0.3.1
