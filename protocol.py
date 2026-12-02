@@ -5,7 +5,7 @@ Implements the Protocol Blueprint exactly:
     "\\n". The receiver keeps a per-connection buffer (LineReader).
   - Section 3 (Message Format): every message has msg_type, player_id,
     payload and timestamp.
-  - Section 4 (Message Types): exactly 8 message types.
+  - Section 4 (Message Types): exactly 10 message types.
   - Section 5 (Error Codes): exactly 3 error codes.
 
 This module has no sockets in it, so the client and the server share it and
@@ -15,7 +15,7 @@ it can be unit tested on its own.
 import json
 import time
 
-# --- Blueprint section 4: the 8 message types ---
+# --- Blueprint section 4: the 10 message types ---
 CONNECT = "CONNECT"
 LOBBY_WAIT = "LOBBY_WAIT"
 GAME_START = "GAME_START"
@@ -24,10 +24,13 @@ STATE_UPDATE = "STATE_UPDATE"
 ERROR = "ERROR"
 DISCONNECT = "DISCONNECT"
 GAME_OVER = "GAME_OVER"
+STATE_RESUME = "STATE_RESUME"
+OPPONENT_DISCONNECTED = "OPPONENT_DISCONNECTED"
 
 MESSAGE_TYPES = frozenset({
     CONNECT, LOBBY_WAIT, GAME_START, MOVE,
     STATE_UPDATE, ERROR, DISCONNECT, GAME_OVER,
+    STATE_RESUME, OPPONENT_DISCONNECTED,
 })
 
 # Types a client may send (blueprint section 4, "Direction" column).
@@ -107,7 +110,7 @@ def decode_message(line):
     """Parse one line into a message dict.
 
     Checks UTF-8, JSON, the 4 required fields, their types, and that msg_type
-    is one of the 8 message types. Raises MalformedMessage on any failure.
+    is one of the 10 message types. Raises MalformedMessage on any failure.
     Payload contents are checked later by the code that handles each type.
     """
     try:

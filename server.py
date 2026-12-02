@@ -3,10 +3,11 @@
 Usage:
     python3 server.py -h
     python3 server.py -p 8080
+    python3 server.py -p 8080 --grace 60
 
 Design documents this file implements:
   - Protocol Blueprint: messages, framing, error codes, termination rules.
-  - FSM Specification: the 8 server states and their transitions.
+  - FSM Specification: the 9 server states and their transitions.
   - Concurrency Design: one worker thread per client, one shared Room, one
     threading.Lock. recv() and framing run outside the lock; validation,
     state changes and sends run inside it.
@@ -19,9 +20,10 @@ import socket
 import sys
 import threading
 
+import netutil
 import protocol as p
 
-# --- FSM specification: the 8 states ---
+# --- FSM specification: the 9 states ---
 INIT = "INIT"
 WAITING_FOR_PLAYERS = "WAITING_FOR_PLAYERS"
 GAME_START = "GAME_START"
@@ -30,6 +32,12 @@ EVALUATE_MOVE = "EVALUATE_MOVE"
 CHECK_WIN_DRAW = "CHECK_WIN_DRAW"
 GAME_OVER = "GAME_OVER"
 CLEANUP = "CLEANUP"
+PAUSED = "PAUSED"
+
+# FSM specification section 6: status of a player whose seat is being held.
+CONNECTED = "CONNECTED"
+TEMPORARILY_DISCONNECTED = "TEMPORARILY_DISCONNECTED"
+GRACE_SECONDS = 60
 
 RECV_SIZE = 4096
 MIN_PORT, MAX_PORT = 1024, 65535
@@ -46,7 +54,7 @@ lock = threading.Lock()
 
 
 class Player:
-    """One registered client."""
+    """One seat in the game. It outlives its socket during a drop."""
 
     def __init__(self, sock, alias, player_id, symbol):
         self.sock = sock
@@ -54,6 +62,15 @@ class Player:
         self.player_id = player_id      # "Player_1" or "Player_2"
         self.symbol = symbol            # "X" or "O"
         self.started = False            # True once GAME_START was sent
+        self.status = CONNECTED
+        self.expired = False            # True once the grace period ran out
+        self.timer = None               # grace period timer
+        self.drops = 0                  # lets an old timer recognise itself
+
+    def cancel_timer(self):
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
 
     def expected_id(self):
         """The player_id this client must send (blueprint section 3).
@@ -66,9 +83,10 @@ class Player:
 class Room:
     """All shared game data. Only touch it while holding `lock`."""
 
-    def __init__(self):
+    def __init__(self, grace=GRACE_SECONDS):
+        self.grace = grace
         self.state = INIT
-        self.players = {}               # socket -> Player
+        self.players = {}               # player_id -> Player
         self.board = p.new_board()
         self.turn = None                # "Player_1" or "Player_2"
         self.moves = 0
@@ -81,17 +99,37 @@ class Room:
 
     def reset(self):
         """CLEANUP: clear the room for the next game."""
+        for player in self.players.values():
+            player.cancel_timer()
         self.players = {}
         self.board = p.new_board()
         self.turn = None
         self.moves = 0
         self.scores = {p.PLAYER_1: 0, p.PLAYER_2: 0}
 
-    def by_id(self, player_id):
-        """Return the Player with this id, or None."""
+    def by_sock(self, sock):
+        """Return the Player using this socket, or None."""
         for player in self.players.values():
-            if player.player_id == player_id:
+            if player.sock is sock:
                 return player
+        return None
+
+    def by_alias(self, alias):
+        """Return the Player with this alias, or None."""
+        for player in self.players.values():
+            if player.alias == alias:
+                return player
+        return None
+
+    def connected(self):
+        """Players that currently have a socket."""
+        return [pl for pl in self.players.values() if pl.sock is not None]
+
+    def opponent(self, player):
+        """The other seat, or None."""
+        for other in self.players.values():
+            if other is not player:
+                return other
         return None
 
 
@@ -134,7 +172,7 @@ def send_error(sock, code, text):
 
 def broadcast(room, msg_type, payload):
     """Send the same message to every connected player, in one lock hold."""
-    for player in list(room.players.values()):
+    for player in room.connected():
         send(player.sock, msg_type, payload)
 
 
@@ -151,20 +189,33 @@ def state_update(room):
 
 # --- FSM actions (caller holds the lock) ---
 
+def reject(sock, text):
+    """Refuse a CONNECT and close that socket."""
+    send_error(sock, p.MALFORMED_MESSAGE, text)
+    hang_up(sock)
+
+
 def register(room, sock, message):
-    """WAITING_FOR_PLAYERS: handle a CONNECT from a new client."""
+    """Handle a CONNECT: new player, returning player, or rejection."""
     alias = message["player_id"]
+    seated = room.by_alias(alias)
+
+    # An alias already seated in a running game is a returning player.
+    if seated is not None and room.state in (PLAYER_TURN, PAUSED):
+        resume(room, seated, sock)
+        return
+
     if room.state != WAITING_FOR_PLAYERS or len(room.players) >= 2:
-        # Concurrency design section 2, step 6: room full. The blueprint has
-        # no room-full code, so MALFORMED_MESSAGE is reused.
-        send_error(sock, p.MALFORMED_MESSAGE,
-                   "The game is full. Try again later.")
-        hang_up(sock)
+        # The blueprint has no room-full code, so MALFORMED_MESSAGE is reused.
+        reject(sock, "The game is full. Try again later.")
+        return
+    if seated is not None:
+        reject(sock, f"The name '{alias}' is taken. Choose another.")
         return
 
     if not room.players:
         player = Player(sock, alias, p.PLAYER_1, "X")
-        room.players[sock] = player
+        room.players[player.player_id] = player
         log.info("'%s' joined as %s (X)", alias, p.PLAYER_1)
         send(sock, p.LOBBY_WAIT,
              {"message": "Waiting for Player_2 to join..."})
@@ -172,9 +223,53 @@ def register(room, sock, message):
 
     # Second CONNECT: this player is Player_2 (O) and the game starts.
     player = Player(sock, alias, p.PLAYER_2, "O")
-    room.players[sock] = player
+    room.players[player.player_id] = player
     log.info("'%s' joined as %s (%s)", alias, player.player_id, player.symbol)
     start_game(room)
+
+
+def state_resume(room, player):
+    """Send one player everything needed to carry on."""
+    send(player.sock, p.STATE_RESUME, {
+        "assigned_id": player.player_id,
+        "symbol": player.symbol,
+        "board": board_copy(room),
+        "next_turn": room.turn,
+        "scores": dict(room.scores),
+    })
+
+
+def resume(room, player, sock):
+    """Attach a new socket to a held seat (FSM specification section 6).
+
+    The old socket may still look alive after a silent link cut, so it is
+    shut down here. Its worker no longer matches any seat.
+    """
+    if player.sock is not None:
+        hang_up(player.sock)
+    player.cancel_timer()
+    player.sock = sock
+    player.status = CONNECTED
+    player.expired = False
+    log.info("%s ('%s') reconnected; board=%s next_turn=%s scores=%s",
+             player.player_id, player.alias, room.board, room.turn,
+             room.scores)
+
+    opponent = room.opponent(player)
+    if opponent.status != CONNECTED:
+        state_resume(room, player)
+        if opponent.expired:
+            end_game(room, "FORFEIT", player.player_id)
+        else:
+            # Still waiting for the other player.
+            send(sock, p.OPPONENT_DISCONNECTED,
+                 {"grace_seconds": room.grace})
+        return
+
+    if room.state == PAUSED:
+        room.set_state(PLAYER_TURN)
+    for each in room.connected():
+        state_resume(room, each)
 
 
 def start_game(room):
@@ -182,7 +277,7 @@ def start_game(room):
     room.set_state(GAME_START)
     room.turn = random.choice([p.PLAYER_1, p.PLAYER_2])
     log.info("First turn: %s", room.turn)
-    for player in list(room.players.values()):
+    for player in room.connected():
         player.started = True
         send(player.sock, p.GAME_START, {
             "assigned_id": player.player_id,
@@ -250,39 +345,73 @@ def end_game(room, outcome, winner):
 def cleanup(room):
     """CLEANUP: shut both sockets, reset the room, wait for new players."""
     room.set_state(CLEANUP)
-    for sock in list(room.players):
-        hang_up(sock)
+    for player in room.connected():
+        hang_up(player.sock)
     room.reset()
     room.set_state(WAITING_FOR_PLAYERS)
 
 
-def player_left(room, sock):
-    """CLIENT_DISCONNECTED event (FSM specification section 5).
+def player_left(room, sock, quit_game=False):
+    """A socket is gone, or its player sent DISCONNECT (quit_game=True).
 
-    Does nothing if `sock` is not in the current room, so a worker that wakes
-    up late after CLEANUP cannot change a new game.
+    Does nothing if no seat uses `sock`, so a worker that wakes up late
+    after CLEANUP or after a reconnect cannot change anything.
     """
-    player = room.players.get(sock)
+    player = room.by_sock(sock)
     if player is None:
         return
-    log.info("%s ('%s') disconnected", player.player_id, player.alias)
-    del room.players[sock]
     hang_up(sock)
 
     if room.state == WAITING_FOR_PLAYERS:
-        # Lobby: remove the player and keep waiting.
+        log.info("%s ('%s') left the lobby", player.player_id, player.alias)
+        del room.players[player.player_id]
         return
     if room.state in (GAME_OVER, CLEANUP):
         return
 
-    # Mid-game (PLAYER_TURN; the other states finish inside one lock hold
-    # before a disconnect can be handled). The player who stayed wins.
-    remaining = next(iter(room.players.values()), None)
-    if remaining is None:
-        # Both players gone: send nothing and clean up.
-        cleanup(room)
+    player.sock = None
+    opponent = room.opponent(player)
+    if quit_game:
+        log.info("%s ('%s') quit", player.player_id, player.alias)
+        end_game(room, "FORFEIT", opponent.player_id)
         return
-    end_game(room, "FORFEIT", remaining.player_id)
+
+    # Mid-game drop: hold the seat, board, turn and scores.
+    player.status = TEMPORARILY_DISCONNECTED
+    player.drops += 1
+    log.info("%s ('%s') is %s; holding the game for %g s",
+             player.player_id, player.alias, player.status, room.grace)
+    log.info("Preserved: board=%s next_turn=%s scores=%s", room.board,
+             room.turn, room.scores)
+    if room.state != PAUSED:
+        room.set_state(PAUSED)
+    player.timer = threading.Timer(room.grace, grace_expired,
+                                   args=(room, player, player.drops))
+    player.timer.daemon = True
+    player.timer.start()
+    if opponent.sock is not None:
+        send(opponent.sock, p.OPPONENT_DISCONNECTED,
+             {"grace_seconds": room.grace})
+
+
+def grace_expired(room, player, drop_number):
+    """Timer thread: the player did not come back in time."""
+    with lock:
+        # Ignore a timer that lost the race with a reconnect or a CLEANUP.
+        if (room.players.get(player.player_id) is not player
+                or player.status != TEMPORARILY_DISCONNECTED
+                or player.drops != drop_number):
+            return
+        log.info("Grace period expired for %s ('%s')", player.player_id,
+                 player.alias)
+        player.expired = True
+        opponent = room.opponent(player)
+        if opponent.status == CONNECTED:
+            end_game(room, "FORFEIT", opponent.player_id)
+        elif opponent.expired:
+            log.info("Both players are gone; abandoning the game")
+            cleanup(room)
+        # Otherwise the opponent still has time left on their own timer.
 
 
 def handle_message(room, sock, line):
@@ -298,7 +427,7 @@ def handle_message(room, sock, line):
         return
 
     msg_type = message["msg_type"]
-    player = room.players.get(sock)
+    player = room.by_sock(sock)
 
     if msg_type not in p.CLIENT_MESSAGE_TYPES:
         send_error(sock, p.MALFORMED_MESSAGE,
@@ -322,7 +451,7 @@ def handle_message(room, sock, line):
         return
 
     if msg_type == p.DISCONNECT:
-        player_left(room, sock)
+        player_left(room, sock, quit_game=True)
     elif msg_type == p.MOVE and room.state == PLAYER_TURN:
         handle_move(room, player, message)
     else:
@@ -340,7 +469,9 @@ def handle_client(sock, addr, room):
         while True:
             try:
                 data = sock.recv(RECV_SIZE)     # blocks outside the lock
-            except DISCONNECT_ERRORS:
+            except DISCONNECT_ERRORS as exc:
+                log.warning("recv() from %s:%d raised %s: %s", *addr,
+                            type(exc).__name__, exc)
                 data = b""                      # error == peer closed
             if data == b"":                     # EOF: stop reading
                 with lock:
@@ -367,8 +498,21 @@ def port_number(text):
     return port
 
 
+def grace_seconds(text):
+    """argparse type: a positive number of seconds."""
+    try:
+        seconds = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"grace must be a number, got '{text}'") from None
+    if not 0 < seconds <= 3600:
+        raise argparse.ArgumentTypeError(
+            "grace must be more than 0 and at most 3600 seconds")
+    return int(seconds) if seconds.is_integer() else seconds
+
+
 def parse_args(argv=None):
-    """Parse -h and -p (Sprint 3 section 2.1)."""
+    """Parse -h, -p and --grace."""
     parser = argparse.ArgumentParser(
         prog="server.py",
         description="Tic-Tac-Toe game server. Listens on 0.0.0.0 and runs "
@@ -377,6 +521,9 @@ def parse_args(argv=None):
     )
     parser.add_argument("-p", "--port", type=port_number, required=True,
                         help=f"listening port ({MIN_PORT}-{MAX_PORT})")
+    parser.add_argument("--grace", type=grace_seconds, default=GRACE_SECONDS,
+                        help="seconds to hold a dropped player's seat "
+                             "(default: %(default)s)")
     return parser.parse_args(argv)
 
 
@@ -386,7 +533,7 @@ def main(argv=None):
                         format="%(asctime)s %(message)s",
                         datefmt="%H:%M:%S")
 
-    room = Room()                       # INIT: create the room...
+    room = Room(args.grace)             # INIT: create the room...
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
@@ -403,6 +550,7 @@ def main(argv=None):
     try:
         while True:                     # main thread only accepts
             sock, addr = listener.accept()
+            netutil.tune(sock)
             worker = threading.Thread(target=handle_client,
                                       args=(sock, addr, room), daemon=True)
             worker.start()

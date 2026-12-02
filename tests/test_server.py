@@ -15,6 +15,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, "..")
 sys.path.insert(0, ROOT)
 
+import netutil  # noqa: E402
 import protocol as p  # noqa: E402
 
 
@@ -73,7 +74,8 @@ class ServerTests(unittest.TestCase):
     def setUp(self):
         self.port = free_port()
         self.proc = subprocess.Popen(
-            [sys.executable, "server.py", "-p", str(self.port)], cwd=ROOT,
+            [sys.executable, "server.py", "-p", str(self.port),
+             "--grace", "1"], cwd=ROOT,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
             try:
@@ -185,12 +187,97 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(over["scores"][y.id], 1)
         self.assertTrue(y.closed())
 
-    def test_forfeit_on_abrupt_close(self):
+    def drop(self, client, reset=False):
+        if reset:
+            netutil.abort_on_close(client.sock)
+        client.close()
+
+    def rejoin(self, port_alias, player_id):
+        client = Client(self.port, port_alias)
+        message = client.expect(p.STATE_RESUME)["payload"]
+        self.assertEqual(message["assigned_id"], player_id)
+        client.id = player_id
+        return client, message
+
+    def alias_of(self, client):
+        return "Alice" if client.id == p.PLAYER_1 else "Bob"
+
+    def test_resume_keeps_board_turn_and_scores(self):
+        for reset in (False, True):
+            with self.subTest(reset=reset):
+                x, y = self.start_game()
+                x.send(p.MOVE, {"row": 1, "col": 1})
+                before = x.expect(p.STATE_UPDATE)["payload"]
+                y.expect(p.STATE_UPDATE)
+                self.drop(x, reset)
+                notice = y.expect(p.OPPONENT_DISCONNECTED)["payload"]
+                self.assertEqual(notice, {"grace_seconds": 1})
+                x2, mine = self.rejoin(self.alias_of(x), x.id)
+                theirs = y.expect(p.STATE_RESUME)["payload"]
+                for state in (mine, theirs):
+                    self.assertEqual(state["board"], before["board"])
+                    self.assertEqual(state["next_turn"], y.id)
+                    self.assertEqual(state["scores"],
+                                     {p.PLAYER_1: 0, p.PLAYER_2: 0})
+                time.sleep(1.2)         # the old timer must not fire
+                y.send(p.MOVE, {"row": 0, "col": 0})
+                x2.expect(p.STATE_UPDATE)
+                y.expect(p.STATE_UPDATE)
+                y.send(p.DISCONNECT, {})
+                x2.expect(p.GAME_OVER)
+                time.sleep(0.2)
+
+    def test_move_rejected_while_paused(self):
         x, y = self.start_game()
-        y.close()
+        self.drop(y)
+        x.expect(p.OPPONENT_DISCONNECTED)
+        x.send(p.MOVE, {"row": 0, "col": 0})
+        self.assertEqual(x.expect(p.ERROR)["payload"]["code"],
+                         p.MALFORMED_MESSAGE)
+
+    def test_grace_expiry_forfeits(self):
+        x, y = self.start_game()
+        self.drop(y)
+        x.expect(p.OPPONENT_DISCONNECTED)
         over = x.expect(p.GAME_OVER)["payload"]
         self.assertEqual((over["outcome"], over["winner"]),
                          ("FORFEIT", x.id))
+
+    def test_both_drop_then_both_return(self):
+        x, y = self.start_game()
+        self.drop(x)
+        y.expect(p.OPPONENT_DISCONNECTED)
+        self.drop(y)
+        time.sleep(0.2)
+        x2, _ = self.rejoin(self.alias_of(x), x.id)
+        x2.expect(p.OPPONENT_DISCONNECTED)
+        y2, _ = self.rejoin(self.alias_of(y), y.id)
+        x2.expect(p.STATE_RESUME)
+        x2.send(p.MOVE, {"row": 0, "col": 0})
+        y2.expect(p.STATE_UPDATE)
+
+    def test_both_gone_resets_room(self):
+        x, y = self.start_game()
+        self.drop(x)
+        self.drop(y)
+        time.sleep(1.5)
+        self.start_game()
+
+    def test_takeover_of_silent_connection(self):
+        x, y = self.start_game()        # x never closes: like a cut link
+        x2, _ = self.rejoin(self.alias_of(x), x.id)
+        y.expect(p.STATE_RESUME)
+        self.assertTrue(x.closed())
+        x2.send(p.MOVE, {"row": 0, "col": 0})
+        y.expect(p.STATE_UPDATE)
+
+    def test_duplicate_name_rejected_in_lobby(self):
+        a = Client(self.port, "Alice")
+        a.expect(p.LOBBY_WAIT)
+        twin = Client(self.port, "Alice")
+        self.assertEqual(twin.expect(p.ERROR)["payload"]["code"],
+                         p.MALFORMED_MESSAGE)
+        self.assertTrue(twin.closed())
 
     def test_lobby_leave_then_new_game(self):
         a = Client(self.port, "Alice")

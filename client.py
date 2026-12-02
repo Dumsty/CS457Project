@@ -7,6 +7,9 @@ Usage:
 The server holds all game state (Protocol Blueprint section 1). This client
 sends CONNECT, MOVE and DISCONNECT, and draws whatever the server sends.
 
+Typing q forfeits. Ctrl+C, Ctrl+D or a lost link only drops the connection:
+run the client again with the same name to resume the game.
+
 Threads:
   - The main thread reads from the socket and prints the board.
   - A daemon thread reads the keyboard and sends moves. When the game ends,
@@ -18,6 +21,7 @@ import socket
 import sys
 import threading
 
+import netutil
 import protocol as p
 
 RECV_SIZE = 4096
@@ -50,6 +54,7 @@ class Game:
         self.board = p.new_board()
         self.next_turn = None
         self.over = False
+        self.paused = False         # True while the opponent is away
         self.lock = threading.Lock()
 
     def player_id(self):
@@ -138,9 +143,32 @@ def handle_server_message(game, message):
             game.next_turn = payload["next_turn"]
         say(*render_board(game.board), turn_status(game))
 
+    elif msg_type == p.STATE_RESUME:
+        with game.lock:
+            game.my_id = payload["assigned_id"]
+            game.symbol = payload["symbol"]
+            game.board = payload["board"]
+            game.next_turn = payload["next_turn"]
+            game.paused = False
+        scores = payload["scores"]
+        score_line = "  |  ".join(
+            f"{game.label(pid)}: {scores.get(pid, 0)}"
+            for pid in (p.PLAYER_1, p.PLAYER_2))
+        say("", "=" * 40,
+            f"GAME RESUMED - you are {game.my_id} ({game.symbol})",
+            f"Score: {score_line}", "=" * 40,
+            *render_board(game.board), turn_status(game))
+
+    elif msg_type == p.OPPONENT_DISCONNECTED:
+        with game.lock:
+            game.paused = True
+        say(f"[PAUSED] Opponent disconnected. Waiting up to "
+            f"{payload.get('grace_seconds')} seconds for them to return...")
+
     elif msg_type == p.ERROR:
         say(f"[ERROR] {payload.get('code')}: {payload.get('message')}")
-        if game.my_id and game.next_turn == game.my_id:
+        if (game.my_id and not game.paused
+                and game.next_turn == game.my_id):
             say(turn_status(game))
 
     elif msg_type == p.GAME_OVER:
@@ -227,8 +255,11 @@ def input_loop(sock, game):
         row, col = move
         if not send(sock, p.MOVE, game.player_id(), {"row": row, "col": col}):
             return
-    # stdin closed (Ctrl+D): leave the game cleanly.
-    disconnect(sock, game)
+    # stdin closed (Ctrl+D or terminal gone): drop without forfeiting.
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 # --- Startup ---
@@ -288,6 +319,7 @@ def connect(server_ip, port, hostname):
         sock.close()
         sys.exit(1)
     sock.settimeout(None)               # blocking from now on
+    netutil.tune(sock)
     return sock
 
 
@@ -319,13 +351,16 @@ def main(argv=None):
     try:
         receive_loop(sock, game)
     except KeyboardInterrupt:
-        say("", "Leaving the game...")
-        disconnect(sock, game)
+        # Abrupt drop: no DISCONNECT, and close() sends RST.
+        say("", "Connection dropped.")
+        netutil.abort_on_close(sock)
     finally:
         sock.close()
 
     if not game.over:
         say("Disconnected from the server.")
+        if game.my_id:
+            say("To resume, run the client again and enter the same name.")
     sys.exit(0)
 
 

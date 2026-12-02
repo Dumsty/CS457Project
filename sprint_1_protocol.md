@@ -52,7 +52,7 @@ After recv 1, nothing is ready. After recv 2, the MOVE is handled. After recv 3,
 
 | Field | Type | Description |
 |---|---|---|
-| `msg_type` | string | One of the eight types below |
+| `msg_type` | string | One of the ten types below |
 | `player_id` | string | The player's alias in `CONNECT`, then `"Player_1"` or `"Player_2"`. `"SERVER"` for server messages. |
 | `payload` | object | Type-specific fields (`{}` if none) |
 | `timestamp` | integer | Unix seconds |
@@ -60,6 +60,8 @@ After recv 1, nothing is ready. After recv 2, the MOVE is handled. After recv 3,
 Board: 3 rows of 3 cells, `board[row][col]`, each `"X"`, `"O"`, or `"-"` (empty).
 
 ## 4. Message Types
+
+There are ten types. `STATE_RESUME` and `OPPONENT_DISCONNECTED` were added in Sprint 5.
 
 The samples below are indented to be easy to read. On the wire, each message is one line (see section 2).
 
@@ -73,6 +75,8 @@ The samples below are indented to be easy to read. On the wire, each message is 
 | `ERROR` | Server -> one Client | Reject a bad message |
 | `DISCONNECT` | Client -> Server | Leave on purpose (the opponent wins by forfeit) |
 | `GAME_OVER` | Server -> both Clients | Send the result |
+| `STATE_RESUME` | Server -> Client | Restore the game after a reconnect |
+| `OPPONENT_DISCONNECTED` | Server -> Client | Say the game is paused for the other player |
 
 ### `CONNECT` (Client -> Server)
 
@@ -246,6 +250,42 @@ Forfeit (the opponent left):
 }
 ```
 
+### `STATE_RESUME` (Server -> Client)
+
+Sent to both players when a dropped player returns. If the other player is still away, only the returning player gets it, followed by `OPPONENT_DISCONNECTED`.
+
+- `assigned_id` (string), `symbol` (string): the receiver's seat.
+- `board` (3x3 array), `next_turn` (string): the preserved game.
+- `scores` (object): wins for each player.
+
+```json
+{
+  "msg_type": "STATE_RESUME",
+  "player_id": "SERVER",
+  "payload": {
+    "assigned_id": "Player_1",
+    "symbol": "X",
+    "board": [["O", "-", "-"], ["-", "X", "-"], ["-", "-", "-"]],
+    "next_turn": "Player_1",
+    "scores": {"Player_1": 0, "Player_2": 0}
+  },
+  "timestamp": 1790985700
+}
+```
+
+### `OPPONENT_DISCONNECTED` (Server -> Client)
+
+- `grace_seconds` (number): how long the server holds the dropped player's seat.
+
+```json
+{
+  "msg_type": "OPPONENT_DISCONNECTED",
+  "player_id": "SERVER",
+  "payload": {"grace_seconds": 60},
+  "timestamp": 1790985690
+}
+```
+
 ## 5. Error Codes
 
 | Code | When |
@@ -254,22 +294,25 @@ Forfeit (the opponent left):
 | `OUT_OF_TURN` | `MOVE` when it is not your turn |
 | `INVALID_MOVE` | `row` or `col` is not an integer from 0 to 2, or the cell is already taken |
 
-## 6. Connection Termination
+## 6. Connection Termination and Reconnection
 
-Each case below becomes one internal event, `CLIENT_DISCONNECTED`.
-
-| What happens | What the server sees |
-|---|---|
-| **Graceful:** client sends `DISCONNECT`, then closes | A `DISCONNECT` message, then `recv()` returns `b""` |
-| **Graceful:** client closes without `DISCONNECT` (TCP FIN) | `recv()` returns `b""` (EOF) |
-| **Abrupt:** the process is killed, the host crashes, or the link is cut (TCP RST or no FIN) | `ConnectionResetError`, `ConnectionAbortedError`, or `BrokenPipeError` on `recv()` or `sendall()` |
-| **Timeout** (if a socket timeout is set) | `TimeoutError` |
+| What happens | What the server sees | Meaning |
+|---|---|---|
+| Client sends `DISCONNECT` (player typed `q`) | A `DISCONNECT` message | **Quit** |
+| Client closes the socket (TCP FIN) | `recv()` returns `b""` | **Drop** |
+| Client aborts (Ctrl+C sends TCP RST) | `ConnectionResetError` | **Drop** |
+| Send to a closed peer | `BrokenPipeError` or `ConnectionResetError` | **Drop** |
+| Link is cut (no FIN or RST) | `TimeoutError` after keepalive or user timeout, about 25 to 30 s | **Drop** |
 
 **Rules**
 
-1. `recv()` returning `b""` (0 bytes) is the EOF condition and means the peer closed the connection. Stop reading, or the loop will spin at 100% CPU.
-2. Wrap every `recv()` and `sendall()` and catch `ConnectionResetError`, `ConnectionAbortedError`, and `BrokenPipeError`.
-3. A failed send counts as a disconnect.
-4. If a player disconnects mid-game, the player who stays gets `GAME_OVER` with `FORFEIT`. If both players are gone, nothing is sent.
-5. If a player disconnects in the lobby, remove them and keep waiting.
-6. After `GAME_OVER`, the server closes both sockets.
+1. `recv()` returning `b""` is EOF. Stop reading.
+2. Wrap every `recv()` and `sendall()` and catch `ConnectionResetError`, `ConnectionAbortedError`, `BrokenPipeError`, and `TimeoutError`.
+3. A failed send counts as a drop.
+4. A **quit** mid-game gives the other player the win by `FORFEIT` at once.
+5. A **drop** mid-game holds the board, turn, and scores for the grace period (default 60 s). The opponent gets `OPPONENT_DISCONNECTED`.
+6. To reconnect, a client opens a new connection and sends `CONNECT` with the same alias. The server attaches the new socket to that seat and replies with `STATE_RESUME`. This also works if the old connection still looks alive; the server shuts the old one down.
+7. If the grace period ends and the opponent is connected, the opponent wins by `FORFEIT`. If both are gone, the room resets once both grace periods have ended.
+8. If a player leaves the lobby, remove them and keep waiting.
+9. Aliases must be unique in the lobby; a duplicate gets `ERROR` (`MALFORMED_MESSAGE`). There is no password, so anyone who knows an alias can take that seat.
+10. After `GAME_OVER`, the server closes both sockets.

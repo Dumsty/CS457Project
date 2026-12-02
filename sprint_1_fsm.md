@@ -16,7 +16,11 @@ stateDiagram-v2
     EVALUATE_MOVE --> CHECK_WIN_DRAW: Valid Move
     CHECK_WIN_DRAW --> PLAYER_TURN: No Result (Send STATE_UPDATE)
     CHECK_WIN_DRAW --> GAME_OVER: Win or Draw
-    PLAYER_TURN --> GAME_OVER: Player Disconnects (Forfeit)
+    PLAYER_TURN --> GAME_OVER: Player Quits (Forfeit)
+    PLAYER_TURN --> PAUSED: Player Drops
+    PAUSED --> PLAYER_TURN: Both Seats Connected (Send STATE_RESUME)
+    PAUSED --> GAME_OVER: Quit, or Grace Expired with Opponent Present
+    PAUSED --> CLEANUP: Both Grace Periods Expired
     GAME_OVER --> CLEANUP: Send GAME_OVER
     CLEANUP --> WAITING_FOR_PLAYERS: Reset for Next Game
 ```
@@ -33,6 +37,7 @@ stateDiagram-v2
 | `CHECK_WIN_DRAW` | Check for a win, then a draw. If neither, flip the turn and send `STATE_UPDATE`. |
 | `GAME_OVER` | Send `GAME_OVER` to each player who is still connected. |
 | `CLEANUP` | Close both sockets and reset the room. |
+| `PAUSED` | At least one player is `TEMPORARILY_DISCONNECTED`. Hold the board, turn, and scores. A `MOVE` gets `ERROR` (`MALFORMED_MESSAGE`, not allowed right now). |
 
 ## 3. Valid Moves
 
@@ -61,12 +66,33 @@ The server sends `ERROR` to the sender only and goes back to `PLAYER_TURN`. The 
 
 ## 5. Disconnections
 
-A player has disconnected if the server receives a `DISCONNECT` message, `recv()` returns `b""`, a `ConnectionResetError` or `BrokenPipeError` is raised, or a send fails.
+A **quit** is a `DISCONNECT` message. A **drop** is `recv()` returning `b""`, a socket error, or a failed send.
 
-| State | What the server does |
+| State | Quit | Drop |
+|---|---|---|
+| `WAITING_FOR_PLAYERS` | Remove the player | Remove the player |
+| `PLAYER_TURN` | `GAME_OVER` (`FORFEIT`) | Go to `PAUSED` |
+| `PAUSED` | `GAME_OVER` (`FORFEIT`) | Hold that seat too, with its own grace timer |
+| `GAME_START`, `EVALUATE_MOVE`, `CHECK_WIN_DRAW` | Finish the current step first, then handle as above | Same |
+| `GAME_OVER`, `CLEANUP` | Ignore | Ignore |
+
+## 6. Player Status and Reconnection
+
+Each seat is `CONNECTED` or `TEMPORARILY_DISCONNECTED`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> CONNECTED: CONNECT
+    CONNECTED --> TEMPORARILY_DISCONNECTED: Drop Mid-Game (start grace timer)
+    TEMPORARILY_DISCONNECTED --> CONNECTED: CONNECT with Same Alias (cancel timer)
+    TEMPORARILY_DISCONNECTED --> [*]: Game Ends
+```
+
+| Event while `PAUSED` | Result |
 |---|---|
-| `WAITING_FOR_PLAYERS` | Remove the player and keep waiting. |
-| `PLAYER_TURN` (either player) | Send `GAME_OVER` with `FORFEIT` to the player who stayed, then go to `CLEANUP`. |
-| `GAME_START`, `EVALUATE_MOVE`, `CHECK_WIN_DRAW` | Finish the current step first. A win or draw that was already decided stands. Otherwise, handle it as in `PLAYER_TURN`. |
-| `GAME_OVER`, `CLEANUP` | Ignore it. |
-| Both players gone | Send nothing and go to `CLEANUP`. |
+| Player returns, opponent connected | `STATE_RESUME` to both, go to `PLAYER_TURN` |
+| Player returns, opponent away | `STATE_RESUME` and `OPPONENT_DISCONNECTED` to the returner, stay `PAUSED` |
+| Player returns, opponent's grace already expired | `STATE_RESUME`, then the returner wins by `FORFEIT` |
+| Grace expires, opponent connected | Opponent wins by `FORFEIT` |
+| Grace expires, opponent away with time left | Keep waiting |
+| Both grace periods expired | `CLEANUP` with no messages |
