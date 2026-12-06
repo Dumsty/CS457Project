@@ -458,19 +458,23 @@ All are from the Python standard library.
 
 ### What went right
 
-- Writing the protocol and FSM first gave the code a clear contract.
-- Keeping framing and validation in `protocol.py`, with no sockets, made it easy to test.
-- Newline-delimited JSON is easy to read in logs and captures.
-- A single lock kept turn checks and board updates consistent.
-- One router with three connected subnets needed no static routes.
+Overall this project went pretty smoothly, and a big reason for that was using AI (Claude) throughout. Since I wrote the protocol blueprint and FSM first, I had a clear contract to hand it, and it could turn that into working code pretty quickly. That let me spend more of my time testing and understanding how things worked instead of fighting with syntax.
+
+- **Planning first paid off.** Having the protocol and state machine written down before any code meant the server and client always agreed on what messages looked like.
+- **Simple message format.** Using one line of JSON per message made everything easy to read, both in the console logs and in Wireshark. I could literally see the MOVE and STATE_UPDATE messages in the packet capture.
+- **Threads and one lock.** One thread per player with a single lock kept turns and the board in sync without any weird race conditions showing up during testing.
+- **The network setup.** Having one router handle routing, DHCP and DNS for all three subnets kept the CML topology simple, with no static routes needed.
+- **Reconnection worked under bad conditions.** Even with 100 ms of latency and 7% packet loss, I could Ctrl+C a client in the middle of a game, rejoin with the same name, and pick up right where I left off.
+- **Testing.** The automated tests caught problems before I ever got into CML, and AI made it quick to add tests for the new reconnect cases.
 
 ### What could be improved
 
-- Reconnection was not in the original design. Forfeit-on-disconnect had to become pause-and-resume, changing the protocol, FSM, server, and client.
-- The client sent `DISCONNECT` on Ctrl+C, which made an abrupt exit look like a deliberate quit.
-- The original plan had two routers; the delivered topology has one.
-- Identity is only the alias. A session token returned at game start would stop seat takeover.
-- Future features: multiple rooms, best-of-N matches with running scores, and TLS.
+Using AI made most of this straightforward, but there were still a few hiccups along the way:
+
+- **Ctrl+C counted as quitting.** The original client sent a DISCONNECT message on Ctrl+C, so an abrupt exit looked the same as choosing to quit. That had to be changed so Ctrl+C just drops the connection and the game waits.
+- **CML quirks.** The clients sometimes booted before the router was ready, so they didn't get an address until I renewed DHCP. Pinging the server by name also failed at first because ping asked for an IPv6 address, even though DNS was working fine. And the CML console would drop lines if I pasted more than one command at a time.
+- **Identity is just a name.** Anyone who knows a player's name could take their seat. A simple session token would fix this.
+- **Future ideas.** Multiple game rooms, best-of-three matches with a running score, and encrypting the connection.
 
 ## Video
 
