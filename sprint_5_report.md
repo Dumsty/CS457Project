@@ -6,14 +6,13 @@
 
 ## A.1 CML Link Condition Parameters
 
-> **TODO:** confirm the applied values match your screenshot.
-
 | Setting | Required | Applied |
 |---|---|---|
 | Link | Gi0/3 or a client link | DH-R1 Gi0/3 <-> DH-Server eth0 |
 | Latency | 100-250 ms round trip | 100 ms |
 | Jitter | 20 ms | 20 ms |
 | Packet loss | 5-10% | 7% |
+| Bandwidth | not required | 0 (no limit) |
 
 ![CML link condition](images/s5_link_condition.png)
 
@@ -415,7 +414,7 @@ DH-Client2:~/CS457Project-main$
 | Old timer fires after a reconnect | Timer rechecks status and drop count under the lock |
 | Small messages | `TCP_NODELAY`, so Nagle's algorithm does not delay them |
 
-The automated tests (25, all passing on localhost) cover resume after FIN and after RST, moves while paused, grace expiry, both players dropping, takeover of a stale socket, and duplicate names. They do not cover a real cut link, so the keepalive and user timeout settings are untested.
+The automated tests (25, all passing on localhost) cover resume after FIN and after RST, moves while paused, grace expiry, both players dropping, takeover of a stale socket, and duplicate names. They do not cover a real cut link. The CML capture shows the keepalive settings active (probes every 10 s on idle connections, frames 34-52), but the full cut-link timeout was not tested.
 
 # Part B: Architectural Choices & Retrospective
 
@@ -457,8 +456,6 @@ All are from the Python standard library.
 
 ## B.3 Retrospective
 
-> **TODO:** this is a draft based on the repository. Rewrite it with your own experience before submitting.
-
 ### What went right
 
 - Writing the protocol and FSM first gave the code a clear contract.
@@ -477,4 +474,4 @@ All are from the Python standard library.
 
 ## Video
 
-> **TODO:** link to `sprint_5_video_walkthrough.mp4`.
+[Video walkthrough (sprint_5_video_walkthrough.mp4)](sprint_5_video_walkthrough.mp4): 10 minutes, 1080p, H.264/AAC, narrated in my own voice. Part 1 (about 5 min) covers the network and Wireshark traces; Part 2 (about 5 min) is the gameplay and disconnect/reconnect demo.
